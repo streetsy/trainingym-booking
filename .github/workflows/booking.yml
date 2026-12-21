@@ -65,6 +65,8 @@ jobs:
         } > config.yaml
 
     - name: Run booking script and send alert
+      env:
+        PING_URL: ${{ secrets.HEALTHCHECKS_PING_URL }}
       run: |
         ARGS=""
         if [ "${{ inputs.dry_run }}" = "true" ]; then ARGS="--dry-run"; fi
@@ -76,4 +78,21 @@ jobs:
         if [ -n "$ONLY" ]; then ARGS="$ARGS --only-id $ONLY"; fi
         CANCEL_ID="${{ inputs.cancel_class_id }}"
         if [ -n "$CANCEL_ID" ]; then ARGS="--cancel-id $CANCEL_ID"; fi
-        python main.py $ARGS | python send.py
+        # Keep going after the pipeline so the check-in below always runs
+        set +e
+        python main.py $ARGS --interval 10 | tee run_output.txt | python send.py
+        STATUS=${PIPESTATUS[2]}
+
+        # Normal run only (no test or cancel options): check in with Healthchecks.io,
+        # but ONLY if the summary shows bookings and nothing failed, was full or was unconfirmed.
+        # If this ping does not arrive by 10:32 (Madrid), Healthchecks.io sends the URGENT alert.
+        if [ -z "$ARGS" ]; then
+          if grep -qF "✅" run_output.txt && ! grep -qF -e "❌" -e "⚠" -e "⏳" -e "🧪" run_output.txt; then
+            curl -fsS -m 10 --retry 5 -o /dev/null "$PING_URL" && echo "Healthchecks.io check-in sent" || echo "Healthchecks.io check-in FAILED to send"
+          else
+            echo "Bookings not all confirmed, so no check-in sent (Healthchecks.io will alert)"
+          fi
+        else
+          echo "Test or cancel run, no check-in sent"
+        fi
+        exit $STATUS
